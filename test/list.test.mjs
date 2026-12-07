@@ -87,3 +87,86 @@ check("… closed ones last (Open and closed)", all.join(" ") === "Accepted#116 
   list.openSetup(cx); list.buttonLabelInput.set_value(""); list.save(cx); await settle();
   check("… and an empty field goes back to CodebaseHQ", world.shared["codebasehq.label"] === "CodebaseHQ", world.shared["codebasehq.label"]);
 }
+
+// Settings: "Show tickets in a pane". Off, a ticket opens in the list's place, with Back.
+{
+  list.openSetup(cx);
+  check("Settings has the checkbox, on by default", /Show tickets in a pane/.test(text(list.render())) && list.inPaneDraft === true);
+  click(list.render(), "setup-in-pane", cx);
+  list.save(cx); await settle();
+  check("unticked and saved, it is shared (the board's copy reads it too)", world.shared["codebasehq.ticketInPane"] === false, world.shared["codebasehq.ticketInPane"]);
+  world.runs.length = 0;
+  const k = list.entryFor("example-shop").tickets[0];
+  click(list.render(), `title-${k.uid}`, cx); await settle();
+  check("a title's click shows the ticket in the list's place, no pane", list.view === "ticket" && list.inline?.inlineRef?.id === k.id && !world.runs.some(([c]) => c === "pane.split"), world.runs);
+  const shown = list.render();
+  check("… the ticket view itself, under a header with Back", Boolean(find(shown, "ticket-view")) && Boolean(find(shown, "ticket-back")) && text(shown).includes(k.summary));
+  click(shown, "ticket-back", cx); await settle();
+  check("Back goes to the list, and the view lets go of the ticket", list.view === "list" && list.inline.inlineRef === null && list.inline.ref === null);
+  world.shared["codebasehq.inline"] = { project: "example-shop", id: 117, uid: "example-shop-117", at: Date.now() + 1 };
+  list.followInline(cx); await settle();
+  check("a title clicked on the board shows here too", list.view === "ticket" && list.inline.inlineRef?.id === 117);
+  sendCommand("open:example-shop:118"); await settle();
+  check("… and so does a notification's click", list.view === "ticket" && list.inline.inlineRef?.id === 118);
+  list.openSetup(cx);
+  check("Settings shows it unticked", list.inPaneDraft === false);
+  click(list.render(), "setup-in-pane", cx); list.save(cx); await settle();
+  world.runs.length = 0;
+  click(list.render(), `title-${k.uid}`, cx); await settle();
+  check("ticked again, a title opens the ticket pane", world.runs.some(([c]) => c === "pane.split") && list.view === "list", world.runs);
+}
+
+// Switching space shows that space's tickets: a ticket shown here gives way to the list, and a
+// pane with no folder there (a mod's) means the space's own folder.
+{
+  const before = { spaces: world.spaces, panes: world.panes, focused: world.focused };
+  world.shared["codebasehq.ticketInPane"] = false;
+  const k = list.entryFor("example-shop").tickets[0];
+  click(list.render(), `title-${k.uid}`, cx); await settle();
+  check("(a ticket is shown in the list's place)", list.view === "ticket");
+  world.spaces = [...before.spaces, { id: "s2", name: "notes", active: false, folder: "/Users/demo/notes", machine: null, tabs: [{ id: "t2", active: true }] }];
+  world.panes = [...before.panes, { pane: "p2", tab: "t2", cwd: null, mod: "codebasehq" }];
+  world.focused = { cwd: null, space: "s2", pane: "p2" };
+  list.watch(cx); await settle();
+  check("in another space the list is back", list.view === "list");
+  check("… with that space's project, though a mod's pane has the focus", list.cwd === "/Users/demo/notes" && list.project().all, { cwd: list.cwd, project: list.project().permalink });
+  world.focused = before.focused;
+  list.watch(cx); await settle();
+  check("back in the shop's space, the shop's tickets", list.project().permalink === "example-shop", list.project().permalink);
+  world.focused = { cwd: null, space: "s1", pane: "p2" };
+  list.watch(cx); await settle();
+  check("a pane with no folder in the same space keeps the list", list.project().permalink === "example-shop" && list.cwd === "/Users/demo/example-shop");
+  Object.assign(world, before);
+  world.shared["codebasehq.ticketInPane"] = true;
+}
+
+// The Project button picks a project to look at until you switch space; back in a space, its own
+// project shows again. Projects once remembered per repo are let go.
+{
+  const before = { spaces: world.spaces, panes: world.panes, focused: world.focused };
+  list.choose("example-blog", cx); await settle();
+  check("a picked project shows, and says it lasts until you switch space", list.project().permalink === "example-blog" && list.project().source === "picked, until you switch space", list.project());
+  world.spaces = [...before.spaces, { id: "s2", name: "notes", active: false, folder: "/Users/demo/notes", machine: null, tabs: [{ id: "t2", active: true }] }];
+  world.panes = [...before.panes, { pane: "p2", tab: "t2", cwd: "/Users/demo/notes", mod: null }];
+  world.focused = { cwd: "/Users/demo/notes", space: "s2", pane: "p2" };
+  list.watch(cx); await settle();
+  check("another space shows its own (no Codebase project: All projects)", list.project().all, list.project());
+  world.focused = before.focused;
+  list.watch(cx); await settle();
+  check("back again, the repo's own project", list.project().permalink === "example-shop" && list.project().source === "from git remote", list.project());
+  Object.assign(world, before);
+
+  // A localStorage of its own (Node's needs a file to work).
+  const store = new Map([["projects", JSON.stringify({ "/Users/demo/example-shop": "example-blog", "": "*", "space:s1": "example-blog" })]]);
+  const realStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k),
+  } });
+  const fresh = new Tickets();
+  fresh.init(undefined, cx); await settle(); fresh.watch(cx); await settle();
+  let kept = null;
+  try { kept = JSON.parse(localStorage.getItem("projects")); } catch {}
+  check("a project once remembered for a repo is let go: the repo shows its remote's", fresh.project().permalink === "example-shop", fresh.project());
+  check("… and only the spaces' own projects stay saved", JSON.stringify(fresh.chosen) === '{"space:s1":"example-blog"}' && JSON.stringify(kept) === '{"space:s1":"example-blog"}', { chosen: fresh.chosen, kept });
+  if (realStorage) Object.defineProperty(globalThis, "localStorage", realStorage); else delete globalThis.localStorage;
+}

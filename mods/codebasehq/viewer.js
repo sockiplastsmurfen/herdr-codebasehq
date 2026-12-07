@@ -268,6 +268,8 @@ export class Viewer {
 
   /** What to show: a ticket ({project, id}) or a project's board ({view: "kanban", project}). */
   wanted() {
+    // The copy in the panel (tickets shown in the list's place) shows what the panel gives it.
+    if (this.inline) return this.inlineRef ?? null;
     const board = props()?.view === "kanban";
     const s = shared(board ? BOARD : OPEN);
     if (board && s?.project) return { ...s, view: "kanban" };

@@ -1,9 +1,11 @@
 // Codebase HQ tickets: every open ticket in the project of the focused terminal.
 //   The project comes from the repo's git remote (git@codebasehq.com:<account>/<project>/<repo>.git);
-//   "Project" picks another one for this repo (or All projects), remembered per repo. Outside a
-//   Codebase repo the default is All projects: every active project is asked, the answers merged.
+//   "Project" picks another one (or All projects) to look at until you switch space: back in a
+//   space, it shows its own project again. Outside a Codebase repo the default is All projects:
+//   every active project is asked, the answers merged.
 //   Click a ticket's title to see the whole ticket and its notes in a pane beside (viewer.js);
-//   click it again to close that pane.
+//   click it again to close that pane. With "Show tickets in a pane" off in Settings, the ticket
+//   shows here instead, in the list's place, with Back to the list.
 //   Click a ticket's status, priority, type, category or assignee to pick another value (saved as a Codebase note with changes).
 //   The copy icon copies "#<id> <summary>"; the arrow icon opens the ticket in the browser.
 // The API username and key live in the macOS keychain (service "herdr-codebasehq"), set up
@@ -25,7 +27,7 @@ import {
 import { Viewer } from "./viewer.js";
 import { FileView } from "./fileview.js";
 import { filterBar, searchOf } from "./filters.js";
-import { viewerPane, toggleTicket, toggleKanban, showTicket, shownTicket, BOARD } from "./panes.js";
+import { viewerPane, toggleTicket, toggleKanban, showTicket, shownTicket, ticketsInPane, BOARD, IN_PANE, INLINE } from "./panes.js";
 
 const WATCH = 1500;       // how often to look at which folder is focused (no exec unless it changed)
 const REFRESH = 120000;   // tickets
@@ -96,7 +98,10 @@ export default class Tickets extends View {
     this.metaVersion = 0;       // counts finished loadChoices, so mergedChoices knows to merge again
     this.merged = null;         // mergedChoices' last answer
     this.noticing = false;
-    this.view = "list";         // "list" | "picker" | "setup" | "new" | "clone"
+    this.view = "list";         // "list" | "picker" | "setup" | "new" | "clone" | "ticket"
+    this.inline = null;         // the ticket view shown in the list's place (a Viewer), made when first needed
+    this.seenInline = shared(INLINE)?.at ?? 0; // the last ticket the board asked this panel to show
+    this.inPaneDraft = true;    // Settings' "Show tickets in a pane", until saved
     this.cwd = undefined;
     this.repo = null;           // { root, remote: {account, project} | null }
     this.cache = new Map();     // project -> { tickets, error, at, loading }
@@ -106,7 +111,14 @@ export default class Tickets extends View {
     this.meta = new Map();      // project -> { statuses, priorities, error, loading }
     this.menu = null;           // { id, kind: "status" | "priority" } while a picker is open on a card
     this.updating = new Set();  // ticket ids being saved
+    // The spaces' own projects (Open without cloning), as "space:<id>" -> permalink. Projects
+    // once remembered per repo or outside a repo are let go: a repo shows its remote's project.
     try { this.chosen = JSON.parse(localStorage.getItem("projects") ?? "{}") ?? {}; } catch { this.chosen = {}; }
+    if (Object.keys(this.chosen).some((key) => !key.startsWith("space:"))) {
+      this.chosen = Object.fromEntries(Object.entries(this.chosen).filter(([key]) => key.startsWith("space:")));
+      if (!checking()) try { localStorage.setItem("projects", JSON.stringify(this.chosen)); } catch {}
+    }
+    this.picked = null;         // { space, permalink }: a project picked with the Project button, until the space changes
     try { this.filters = JSON.parse(localStorage.getItem("filters") ?? "{}") ?? {}; } catch { this.filters = {}; }
     this.filterMenu = null;     // the filter whose values are open under the bar
     this.people = null;         // everyone on the account (accountUsers): names and pictures
@@ -162,6 +174,7 @@ export default class Tickets extends View {
     cx.timer.every(WATCH, (cx) => { this.watch(cx); this.followChanges(cx); });
     cx.timer.every(REFRESH, (cx) => this.load(cx, "timer"));
     cx.timer.every(NOTICE, (cx) => this.notice(cx));
+    cx.timer.every(300, (cx) => this.followInline(cx));
     if (!checking()) cx.spawn((cx) => this.followCommands(cx));
   }
 
@@ -170,17 +183,29 @@ export default class Tickets extends View {
   watch(cx) {
     if (this.creds === undefined) return;
     const f = focused();
-    const cwd = f?.cwd ?? null;
-    // Another space in the same folder can have a project of its own (choiceKey).
-    if (f?.space && f.space !== this.space) {
+    let cwd = f?.cwd ?? null;
+    const pane = f?.pane ? panes().find((x) => x.pane === f.pane) : null;
+    let noFolder = !cwd || Boolean(pane?.mod);
+    const otherSpace = Boolean(f?.space) && f.space !== this.space;
+    // In another space, a pane with no folder (the ticket view, another mod) means that space:
+    // its own folder.
+    if (otherSpace && noFolder) {
+      const own = spaces().find((s) => s.id === f.space)?.folder;
+      if (own) { cwd = own; noFolder = false; }
+    }
+    if (otherSpace) {
       this.space = f.space;
+      // A project picked in the space before is let go: that space's own project, back again.
+      this.picked = null;
+      // That space's tickets, not a ticket shown here from the one before.
+      if (this.view === "ticket") this.closeHere(cx);
+      // Another space in the same folder can have a project of its own (spaceProject).
       if (cwd === this.cwd) { this.load(cx, false); cx.notify(); }
     }
     if (cwd === this.cwd) return;
-    // A pane with no folder (the ticket view, another mod) isn't somewhere else: keep showing
-    // what was shown. Only the very first look settles for "outside a repo".
-    const pane = f?.pane ? panes().find((x) => x.pane === f.pane) : null;
-    if (this.cwd !== undefined && (!cwd || pane?.mod)) return;
+    // Within a space, a pane with no folder isn't somewhere else: keep showing what was shown.
+    // Only the very first look settles for "outside a repo".
+    if (this.cwd !== undefined && noFolder) return;
     this.cwd = cwd;
     const machine = spaces().find((s) => s.id === f?.space)?.machine ?? undefined;
     cx.spawn(async (cx) => {
@@ -192,24 +217,28 @@ export default class Tickets extends View {
     });
   }
 
-  /** Where a choice is remembered: the repo, or "" for anywhere outside one. */
-  choiceKey() {
-    if (this.repo?.root) return this.repo.root;
-    // Outside a repo, a space can have a project of its own (Open without cloning).
-    const own = spaceKey(focused()?.space);
-    return own && own in this.chosen ? own : "";
+  /** Outside a repo, the space's own project (Open without cloning), if it has one. */
+  spaceProject() {
+    if (this.repo?.root) return null;
+    return this.chosen[spaceKey(this.space ?? focused()?.space)] ?? null;
   }
 
-  /** What this place shows when nothing was chosen: the remote's project, else all projects. */
+  /** What this place shows when nothing is picked: the remote's project, the space's own, else all projects. */
   defaultProject() {
-    return this.repo?.remote?.project ?? ALL;
+    return this.repo?.remote?.project ?? this.spaceProject() ?? ALL;
+  }
+
+  /** The project picked with the Project button, while still in the space it was picked in. */
+  pickedProject() {
+    return this.picked && this.picked.space === (this.space ?? null) ? this.picked.permalink : null;
   }
 
   project() {
-    const chosen = this.chosen[this.choiceKey()];
-    const permalink = chosen ?? this.defaultProject();
-    const source = chosen ? (this.repo?.root ? "chosen for this repo" : this.choiceKey() ? "chosen for this space" : "chosen outside a repo")
+    const picked = this.pickedProject();
+    const permalink = picked ?? this.defaultProject();
+    const source = picked ? "picked, until you switch space"
       : this.repo?.remote ? "from git remote"
+      : this.spaceProject() ? "chosen for this space"
       : this.repo?.root ? "default: this repo has no Codebase remote"
       : "default outside a repo";
     // The project's own name ("Example Shop") once the project list is in, else its permalink.
@@ -444,12 +473,10 @@ export default class Tickets extends View {
 
   /**
    * Going to a project from its name: the list there shows that project, so a project or All
-   * projects picked for that checkout before is let go (it follows the git remote again).
+   * projects picked before is let go (it follows the git remote again).
    */
-  followRemote(root) {
-    if (!root || !(root in this.chosen)) return;
-    delete this.chosen[root];
-    this.saveChosen();
+  followRemote() {
+    this.picked = null;
   }
 
   saveChosen() {
@@ -476,7 +503,7 @@ export default class Tickets extends View {
   async goTo(k, cx) {
     const found = await this.spaceFor(k.project);
     if (found) {
-      this.followRemote(found.root);
+      this.followRemote();
       run("space.select", { id: found.space.id });
       await this.showListIn((x) => x.id === found.space.id, cx);
       return;
@@ -485,7 +512,7 @@ export default class Tickets extends View {
     const tabs = new Set(local.flatMap((x) => x.tabs.map((tab) => tab.id)));
     const folders = [expandHome(this.projectsDir), ...local.map((x) => x.folder), ...panes().filter((x) => tabs.has(x.tab)).map((x) => x.cwd)];
     const folder = await findProjectCheckout(k.project, [...new Set(folders.filter(Boolean))]).catch(() => null);
-    if (folder) { this.followRemote(folder); run("space.new", { folder }); await this.showListIn((x) => x.folder === folder, cx); }
+    if (folder) { this.followRemote(); run("space.new", { folder }); await this.showListIn((x) => x.folder === folder, cx); }
     else this.openClone(k, cx);
   }
 
@@ -737,6 +764,41 @@ export default class Tickets extends View {
     }
   }
 
+  /** Shows a ticket where the setting says: in the ticket pane, or here in the list's place. */
+  showTicket(ref, cx) {
+    if (ticketsInPane()) showTicket(ref, cx); else this.showHere(ref, cx);
+  }
+
+  /** Shows a ticket in the panel, in the list's place (Back goes to the list), and shows the panel. */
+  showHere(ref, cx) {
+    if (!this.inline) {
+      this.inline = new Viewer();
+      this.inline.inline = true;
+      this.inline.init(cx);
+    }
+    this.inline.inlineRef = { project: ref.project, id: ref.id, uid: ref.uid, projectName: ref.projectName };
+    this.inline.check(cx);
+    this.menu = null;
+    this.view = "ticket";
+    this.showList();
+    cx.notify();
+  }
+
+  /** Back to the list: the ticket view lets go of its ticket, so it stops reloading it. */
+  closeHere(cx) {
+    this.view = "list";
+    if (this.inline) { this.inline.inlineRef = null; this.inline.check(cx); }
+    cx.notify();
+  }
+
+  /** A ticket the board asked to show here (its title clicked, with tickets shown in the panel). */
+  followInline(cx) {
+    const r = shared(INLINE);
+    if (!r?.at || r.at <= this.seenInline) return;
+    this.seenInline = r.at;
+    if (r.project && r.id) this.showHere(r, cx);
+  }
+
   /** Commands for this copy: "open:<project>:<id>" (a note notification clicked) shows that ticket. */
   async followCommands(cx) {
     for (;;) {
@@ -746,7 +808,7 @@ export default class Tickets extends View {
       if (!m) continue;
       const [, project, id] = m;
       const projectName = this.projectList?.find((x) => x.permalink === project)?.name ?? project;
-      showTicket({ project, id: Number(id), uid: `${project}-${id}`, projectName }, cx);
+      this.showTicket({ project, id: Number(id), uid: `${project}-${id}`, projectName }, cx);
       cx.notify();
     }
   }
@@ -866,8 +928,8 @@ export default class Tickets extends View {
         // The lists that may show it are out of date now.
         for (const [key, entry] of this.cache) if (key.startsWith(`${d.project}\n`) || key.startsWith(`${ALL}\n`)) entry.at = 0;
         this.load(cx, true);
-        // Show it in the ticket pane (opening one if there is none; never closing it).
-        showTicket({ project: d.project, id: k.id, uid: `${d.project}-${k.id}`, projectName: d.projectName ?? d.project }, cx);
+        // Show it in the ticket pane (opening one if there is none; never closing it), or here.
+        this.showTicket({ project: d.project, id: k.id, uid: `${d.project}-${k.id}`, projectName: d.projectName ?? d.project }, cx);
       } catch (e) {
         d.saving = false;
         d.error = errText(e);
@@ -884,11 +946,9 @@ export default class Tickets extends View {
     cx.notify();
   }
 
+  /** Looks at another project (or All projects) until the space changes; null: this place's own again. */
   choose(permalink, cx) {
-    const key = this.choiceKey();
-    if (permalink && permalink !== this.defaultProject()) this.chosen[key] = permalink;
-    else delete this.chosen[key];
-    this.saveChosen();
+    this.picked = permalink && permalink !== this.defaultProject() ? { space: this.space ?? null, permalink } : null;
     this.view = "list";
     this.load(cx, false);
     cx.notify();
@@ -901,6 +961,7 @@ export default class Tickets extends View {
     this.base.set_value(this.baseUrl ?? "");
     this.projectsDirInput.set_value(this.projectsDir);
     this.buttonLabelInput.set_value(this.buttonLabel === BUTTON_LABEL ? "" : this.buttonLabel);
+    this.inPaneDraft = ticketsInPane();
     this.setupError = null;
     cx.notify();
   }
@@ -930,6 +991,7 @@ export default class Tickets extends View {
         this.buttonLabel = buttonLabel;
         try { if (buttonLabel !== BUTTON_LABEL) localStorage.setItem("buttonLabel", buttonLabel); else localStorage.removeItem("buttonLabel"); } catch {}
         setShared(LABEL, buttonLabel);
+        setShared(IN_PANE, this.inPaneDraft);
         const changed = !this.creds || this.creds.user !== user || this.creds.key !== key;
         if (changed) {
           await saveCredentials(user, key);
@@ -1008,6 +1070,7 @@ export default class Tickets extends View {
       : this.view === "picker" ? this.renderPicker(t)
       : this.view === "new" ? this.renderNew(t)
       : this.view === "clone" && this.cloning ? this.renderClone(t)
+      : this.view === "ticket" && this.inline ? this.renderTicket(t)
       : this.renderList(t);
     return root.bg(t.surface).text_color(t.foreground).child(body);
   }
@@ -1121,7 +1184,7 @@ export default class Tickets extends View {
             .child(div().id(`title-${k.uid}`).flex_1().min_w(0).text_size(13).rounded(4)
               .text_color(shown ? t.accent : t.foreground).hover((s) => s.text_color(t.accent))
               .tooltip(shown ? "Close the ticket view" : "Show the whole ticket")
-              .on_click((_e, cx) => { toggleTicket(k, cx); cx.notify(); })
+              .on_click((_e, cx) => { if (ticketsInPane()) toggleTicket(k, cx); else this.showHere(k, cx); cx.notify(); })
               .child(k.summary))
             .child(h_flex().flex_none().gap(2).mt(-2).mr(-6)
               .child(iconLink(t, `copy-${k.uid}`, this.copied === k.uid ? "mods/codebasehq/check.svg" : "mods/codebasehq/copy.svg", (cx) => {
@@ -1393,6 +1456,14 @@ export default class Tickets extends View {
           .child(this.button(t, "clone-cancel", "Cancel", back))));
   }
 
+  /** A ticket in the list's place: the ticket view (viewer.js) under a header with Back. */
+  renderTicket(t) {
+    const r = this.inline.inlineRef;
+    return v_flex().size_full().min_h(0)
+      .child(this.header(t, "Ticket", r ? `#${r.id}` : "", [this.button(t, "ticket-back", "Back", (cx) => this.closeHere(cx))]))
+      .child(v_flex().flex_1().min_h(0).child(this.inline.render(t)));
+  }
+
   renderSetup(t) {
     const fallback = defaultBase(this.account());
     let base = fallback;
@@ -1422,6 +1493,14 @@ export default class Tickets extends View {
         .child(label("Button name"))
         .child(input(this.buttonLabelInput))
         .child(hint(`The name of this panel's button in the tab bar. Empty: ${BUTTON_LABEL}.`))
+        .child(h_flex().id("setup-in-pane").mt(14).gap(8).items_center().cursor_pointer()
+          .on_click((_e, cx) => { this.inPaneDraft = !this.inPaneDraft; cx.notify(); })
+          .child(div().size(14).flex_none().rounded(3).border(1)
+            .border_color(this.inPaneDraft ? t.accent : t.input).bg(this.inPaneDraft ? t.accent : t.background)
+            .flex().items_center().justify_center()
+            .when(this.inPaneDraft, (el) => el.child(svg("mods/codebasehq/check.svg").size(10).text_color(t.accent_foreground))))
+          .child(div().text_size(12.5).text_color(t.foreground).child("Show tickets in a pane")))
+        .child(hint("On: a ticket opens in a pane beside. Off: it opens here, in the list's place."))
         .when(Boolean(this.setupError), (el) => el.child(div().pt(10).text_size(12).text_color(t.ansi1).child(this.setupError)))
         .child(h_flex().pt(16).gap(8)
           .child(this.button(t, "save", this.saving ? "Saving…" : "Save", (cx) => this.save(cx), true))

@@ -10,7 +10,8 @@ A [Herdr](https://herdr.dev) mod for [Codebase HQ](https://www.codebasehq.com) t
 
 - **Project from the git remote.** The focused terminal's repo decides the project
   (`git@codebasehq.com:<account>/<project>/<repo>.git`). The **folder** icon picks another project,
-  or **All projects**, for that repo; the choice is remembered per repo. Outside a Codebase
+  or **All projects**, to look at until you switch space: back in a space, its repo's own
+  project shows again. Outside a Codebase
   repo the default is **All projects**: every active project is asked (8 at a time) and the
   answers are merged, newest first, with the project's name on each card. Click the name to
   go to the space that works in that project (the list there then shows that project), or to open one in a local checkout of it
@@ -96,8 +97,10 @@ A [Herdr](https://herdr.dev) mod for [Codebase HQ](https://www.codebasehq.com) t
   API Credentials in Codebase) are entered in the panel the first time and kept in the
   macOS keychain under the service `herdr-codebasehq`. Settings also has the **default project
   folder** (`~/Sites` unless you change it): where projects are cloned and checkouts looked for, and the
-  **button name**: the name of the panel's button in the tab bar (`CodebaseHQ` unless you change it). Links in tickets open only if they are
-  web (http/https) links.
+  **button name**: the name of the panel's button in the tab bar (`CodebaseHQ` unless you change it), and
+  **Show tickets in a pane** (on by default): unticked, a ticket's title opens the ticket in the
+  panel, in the list's place, with **Back** to the list, instead of in a pane beside. Links in
+  tickets open only if they are web (http/https) links.
 
 The mod calls `https://api3.codebasehq.com` and runs `git`, `security` (macOS), `curl`,
 `sips`, `osascript` (PDFKit and the text system, to draw pages), `qlmanage` and `shasum`. It is macOS only.

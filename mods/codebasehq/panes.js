@@ -4,9 +4,16 @@
 //   the list (main.js) and the board (kanban.js) open and close them, through these.
 //   panes() names only the mod, so shared("codebasehq.panes") remembers which pane is which:
 //   { [pane id]: "ticket" | "kanban" }, noted when the pane is opened.
+//   With "Show tickets in a pane" turned off in Settings (shared("codebasehq.ticketInPane") false),
+//   a ticket shows in the panel instead, in the list's place: shared("codebasehq.inline") asks the
+//   panel (main.js) to show it, with when it was asked.
 import { spaces, panes, run, shared, setShared } from "herdr";
 
 export const OPEN = "codebasehq.open", BOARD = "codebasehq.board", PANES = "codebasehq.panes";
+export const IN_PANE = "codebasehq.ticketInPane", INLINE = "codebasehq.inline";
+
+/** Whether a ticket opens in the ticket pane (the default) or in the panel, in the list's place. */
+export const ticketsInPane = () => shared(IN_PANE) !== false;
 
 const activeTab = () => spaces().find((s) => s.active)?.tabs?.find((x) => x.active)?.id;
 
@@ -52,11 +59,12 @@ export function closeViewer(kind, pane) {
 
 /** The ticket the ticket pane shows (its uid), or null when there is no ticket pane. */
 export function shownTicket() {
-  return viewerPane("ticket") ? shared(OPEN)?.uid ?? null : null;
+  return ticketsInPane() && viewerPane("ticket") ? shared(OPEN)?.uid ?? null : null;
 }
 
 /** Shows a ticket in the ticket pane (opening it beside), or closes the pane if it shows this one. */
 export function toggleTicket(k, cx) {
+  if (!ticketsInPane()) return showTicket({ project: k.project, id: k.id, uid: k.uid, projectName: k.projectName }, cx);
   const pane = viewerPane("ticket");
   if (pane && shared(OPEN)?.uid === k.uid) return closeViewer("ticket", pane);
   const ref = { project: k.project, id: k.id, uid: k.uid, projectName: k.projectName };
@@ -66,6 +74,7 @@ export function toggleTicket(k, cx) {
 
 /** Shows a ticket in the ticket pane, opening one if needed; never closes it. */
 export function showTicket(ref, cx) {
+  if (!ticketsInPane()) return setShared(INLINE, { ...ref, at: Date.now() });
   setShared(OPEN, ref);
   if (!viewerPane("ticket")) openViewer("ticket", ref, cx);
 }
